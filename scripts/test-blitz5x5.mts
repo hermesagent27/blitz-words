@@ -100,3 +100,55 @@ test("finds a word crossing a diagonal on 5x5", () => {
   assert.deepEqual(words.map(word => word.word), ["abcde"]);
   assert.equal(words[0]!.path.length, 5);
 });
+
+/**
+ * Real game board from a Blitz Words screenshot (public/blitz-board-example.jpg):
+ *   WEDEG / ORDST / TUIPU / CIPKY / REALL
+ * Adjacency is 8-way; letters that touch count.
+ */
+const example = board([
+  "WEDEG",
+  "ORDST",
+  "TUIPU",
+  "CIPKY",
+  "REALL",
+]);
+
+test("example 5x5 board: largest words win and stay adjacent", () => {
+  const words = suggestedWords(example, dictionary("real", "word", "tuip", "reall"));
+  // REALL (5 tiles, bottom row) beats plain REAL because largest word wins.
+  assert.equal(words[0]!.word, "reall");
+  assert.equal(words[0]!.score, 5);
+  assert.deepEqual(words[0]!.path, [
+    { row: 4, col: 0 },
+    { row: 4, col: 1 },
+    { row: 4, col: 2 },
+    { row: 4, col: 3 },
+    { row: 4, col: 4 },
+  ]);
+  // WORD is reachable diagonally: W(0,0) O(1,0) R(1,1) D(0,2).
+  assert.ok(words.some(word => word.word === "word"), "finds WORD zig-zagging diagonally");
+  assert.ok(words.every(word => word.score === word.path.length));
+  for (const word of words) {
+    for (let i = 1; i < word.path.length; i++) {
+      const dr = Math.abs(word.path[i]!.row - word.path[i - 1]!.row);
+      const dc = Math.abs(word.path[i]!.col - word.path[i - 1]!.col);
+      assert.ok(dr <= 1 && dc <= 1, `${word.word} path steps must stay adjacent`);
+    }
+  }
+});
+
+test("example 5x5 board: gravity after playing REAL drops letters cleanly", () => {
+  const real = [{ row: 4, col: 0 }, { row: 4, col: 1 }, { row: 4, col: 2 }, { row: 4, col: 3 }];
+  const after = applyGravity(example, real);
+  // Columns 0-3 lose the bottom tile, everything above falls one, top blanks.
+  assert.deepEqual(letters(after).map(row => row.slice(0, 4)), [
+    "....",
+    "WEDE",
+    "ORDS",
+    "TUIP",
+    "CIPK",
+  ]);
+  // Column 4 untouched by that path.
+  assert.deepEqual(letters(after).map(row => row[4]).join(""), "GTUYL");
+});
