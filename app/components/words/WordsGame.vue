@@ -3,7 +3,6 @@ import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, Tile } from "~/utils/solver";
 
 import { projectBoardPoint } from "~/utils/boardGeometry";
-import { createBoardConsensus, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
 import { BOARD_SIZE, predictedBoards, predictPathPosition, suggestedWords } from "~/utils/solver";
 import { createWordSpeech } from "~/utils/wordSpeech";
@@ -11,7 +10,6 @@ import { createWordSpeech } from "~/utils/wordSpeech";
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
 const { error: ocrError, detectGrid } = useOcr();
-const consensus = createBoardConsensus();
 const snapshotEl = ref<HTMLCanvasElement | null>(null);
 const frozen = ref<{ width: number; height: number } | null>(null);
 
@@ -38,7 +36,13 @@ let animationEndsAt = 0;
 let acquiring = true;
 let revision = 0;
 let working = false;
-let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
+const SNAPSHOTS_PER_REFRESH = 3;
+const queue: { frame: HTMLCanvasElement; revision: number }[] = [];
+let reads: Tile[][][] = [];
+let lastGoodFrame: HTMLCanvasElement | null = null;
+let lastCorners: Point[] | null = null;
+let snapshotsTaken = 0;
+let processedThisRound = 0;
 let speech: ReturnType<typeof createWordSpeech<SpeechSynthesisUtterance>> | null = null;
 const silentSequence = createSilentPathSequence(animateWord, finishPlayback);
 
@@ -103,8 +107,12 @@ function resetBoard() {
   acquiring = true;
   scanning.value = scanTimer !== null;
   revision++;
-  pending = null;
-  consensus.reset();
+  queue.length = 0;
+  reads = [];
+  lastGoodFrame = null;
+  lastCorners = null;
+  snapshotsTaken = 0;
+  processedThisRound = 0;
   detection.value = null;
   tiles.value = null;
   selectedWords.value = [];
@@ -236,7 +244,7 @@ function lockSnapshot(frame: HTMLCanvasElement) {
   acquiring = false;
   scanning.value = false;
   revision++;
-  pending = null;
+  queue.length = 0;
   statusLine.value = "Board locked — press Refresh to scan again";
   if (selectedWords.value.length)
     startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
@@ -256,11 +264,44 @@ function stopScanning() {
   scanTimer = null;
   scanning.value = false;
   revision++;
-  pending = null;
+  queue.length = 0;
+}
+
+function voteBoard(boards: Tile[][][]): Tile[][] {
+  return Array.from({ length: BOARD_SIZE }, (_, r) => Array.from({ length: BOARD_SIZE }, (_, c) => {
+    const counts = new Map<string, number>();
+    for (const board of boards) {
+      const letter = board[r]![c]!.letter;
+      if (letter)
+        counts.set(letter, (counts.get(letter) ?? 0) + 1);
+    }
+    let letter = "";
+    let best = 0;
+    for (const [candidate, count] of counts) {
+      if (count > best) {
+        letter = candidate;
+        best = count;
+      }
+    }
+    return { row: r, col: c, letter };
+  }));
+}
+
+function finishAcquisition() {
+  if (!acquiring || !lastGoodFrame || !reads.length) {
+    acquiring = true;
+    scanning.value = false;
+    statusLine.value = ocrError.value ? "Scan failed — press Refresh" : "Board not visible — press Refresh";
+    return;
+  }
+  const board = voteBoard(reads);
+  detection.value = lastCorners;
+  solveCurrent(board);
+  lockSnapshot(lastGoodFrame);
 }
 
 function captureSnapshot() {
-  if (!cameraReady.value || !acquiring)
+  if (!cameraReady.value || !acquiring || snapshotsTaken >= SNAPSHOTS_PER_REFRESH)
     return;
   const source = captureFrame();
   if (!source)
@@ -274,7 +315,8 @@ function captureSnapshot() {
     return;
   }
   context.drawImage(source, 0, 0);
-  pending = { frame, revision };
+  snapshotsTaken++;
+  queue.push({ frame, revision });
   void processSnapshots();
 }
 
@@ -283,43 +325,24 @@ async function processSnapshots() {
     return;
   working = true;
   try {
-    while (pending) {
-      const snapshot: { frame: HTMLCanvasElement; revision: number } = pending;
-      pending = null;
+    while (queue.length) {
+      const snapshot = queue.shift()!;
       const result = await detectGrid(snapshot.frame);
       if (snapshot.revision !== revision)
         continue;
       processedSnapshots.value++;
-      if (!result) {
-        consensus.reset();
-        if (frozen.value) {
-          statusLine.value = ocrError.value ? "Scan failed — keeping snapshot" : "Board not visible — keeping snapshot";
-          continue;
-        }
-        tiles.value = null;
-        selectedWords.value = [];
-        lastSignature.value = "";
-        detection.value = null;
-        statusLine.value = ocrError.value ? "Scan failed" : "Board not visible";
-        continue;
+      processedThisRound++;
+      if (result && !result.obstructed) {
+        reads.push(result.tiles);
+        lastGoodFrame = snapshot.frame;
+        lastCorners = result.corners;
+        statusLine.value = `Read ${reads.length}/${SNAPSHOTS_PER_REFRESH} snapshots`;
       }
-      if (result.obstructed) {
-        consensus.interrupt();
-        statusLine.value = frozen.value ? "Board obstructed — keeping snapshot" : "Board obstructed — waiting for a clear view";
-        continue;
+      else {
+        statusLine.value = result ? "Board obstructed — snapshot skipped" : "Board not visible — snapshot skipped";
       }
-      const board = consensus.update(result.tiles);
-      const currentBoard = currentConfirmedBoard(board, result.tiles);
-      if (frozen.value && !hasEnoughReadableTiles(currentBoard)) {
-        statusLine.value = `Reading board: ${currentBoard.flat().filter(tile => tile.letter).length}/25 confirmed — keeping snapshot`;
-        continue;
-      }
-      detection.value = result.corners;
-      solveCurrent(currentBoard);
-      const count = currentBoard.flat().filter(tile => tile.letter).length;
-      statusLine.value = `Reading board: ${count}/25 confirmed`;
-      if (hasEnoughReadableTiles(currentBoard))
-        lockSnapshot(snapshot.frame);
+      if (processedThisRound >= SNAPSHOTS_PER_REFRESH)
+        finishAcquisition();
     }
   }
   finally {
