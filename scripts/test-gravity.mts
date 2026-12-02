@@ -4,8 +4,8 @@ import { test } from "node:test";
 import { applyGravity, predictedBoards, predictPathPosition, suggestedWords, Trie, wordPathChanged } from "../app/utils/solver.ts";
 
 function board(rows: string[]) {
-  return rows.map((letters, row) =>
-    [...letters].map((letter, col) => ({ row, col, letter })));
+  return Array.from({ length: 5 }, (_, row) =>
+    [...(rows[row] ?? "").padEnd(5, ".")].map((letter, col) => ({ row, col, letter: letter === "." ? "" : letter })));
 }
 
 function letters(tiles: ReturnType<typeof board>) {
@@ -22,7 +22,7 @@ function dictionary(...words: string[]) {
 test("suggestions remain playable in top-down order after each fall", () => {
   const original = board(["ABCD", "EFGH", "IJKL", "MNOP"]);
   const words = suggestedWords(original, dictionary("dcbe", "afjg", "nmi"));
-  assert.deepEqual(words.map(word => word.word), ["dcbe", "afjg", "nmi"]);
+  assert.deepEqual(words.map(word => word.word), ["afjg", "dcbe", "nmi"]);
   let current = original;
   let moved = false;
   for (const word of words) {
@@ -68,10 +68,10 @@ test("unused letters fall in order and new cells appear at the top", () => {
     { row: 1, col: 0 },
     { row: 2, col: 1 },
   ]);
-  assert.deepEqual(letters(result), ["..CD", ".BGH", "AFKL", "INOP"]);
-  assert.deepEqual(letters(original), ["ABCD", "EFGH", "IJKL", "MNOP"]);
-  for (let row = 0; row < 4; row++) {
-    for (let col = 0; col < 4; col++) {
+  assert.deepEqual(letters(result), ["..CD.", ".BGH.", "AFKL.", "INOP.", "....."]);
+  assert.deepEqual(letters(original), ["ABCD.", "EFGH.", "IJKL.", "MNOP.", "....."]);
+  for (let row = 0; row < 5; row++) {
+    for (let col = 0; col < 5; col++) {
       assert.equal(result[row]![col]!.row, row);
       assert.equal(result[row]![col]!.col, col);
     }
@@ -85,14 +85,14 @@ test("removing a whole column leaves only new blank cells", () => {
     { row: 2, col: 2 },
     { row: 3, col: 2 },
   ]);
-  assert.deepEqual(letters(result), ["AB.D", "EF.H", "IJ.L", "MN.P"]);
+  assert.deepEqual(letters(result), ["AB.D.", "EF.H.", "IJ.L.", "MN.P.", "....."]);
 });
 
 test("unknown surviving cells keep their positions in the falling stack", () => {
   const original = board(["ABCD", "EFGH", "IJKL", "MNOP"]);
   original[1]![0]!.letter = "";
   const result = applyGravity(original, [{ row: 3, col: 0 }]);
-  assert.deepEqual(letters(result), [".BCD", "AFGH", ".JKL", "INOP"]);
+  assert.deepEqual(letters(result), [".BCD.", "AFGH.", ".JKL.", "INOP.", "....."]);
 });
 
 test("played-word detection requires every path letter to be readable and changed", () => {
@@ -138,8 +138,18 @@ test("predictedBoards drops survivors and blanks the top row after each play", (
   const words = suggestedWords(original, dictionary("afj", "nolkf", "jgc"));
   const boards = predictedBoards(original, words);
   assert.equal(boards.length, words.length);
-  assert.deepEqual(letters(boards[0]!), ["ABCD", "EFGH", "IJKL", "MNOP"]);
-  assert.deepEqual(letters(boards[1]!), ["A...", "E..D", "IBCH", "MJGP"]);
+  assert.deepEqual(letters(boards[0]!), ["ABCD.", "EFGH.", "IJKL.", "MNOP.", "....."]);
+  assert.deepEqual(letters(boards[1]!), ["A....", "E..D.", "IBCH.", "MJGP.", "....."]);
+});
+
+test("predicted boards remove later words at their fallen positions", () => {
+  const original = board(["A....", "B....", "C....", "D....", "E...."]);
+  const words = [
+    { word: "e", score: 1, path: [{ row: 4, col: 0 }] },
+    { word: "c", score: 1, path: [{ row: 2, col: 0 }] },
+    { word: "a", score: 1, path: [{ row: 0, col: 0 }] },
+  ];
+  assert.deepEqual(letters(predictedBoards(original, words)[2]!).map(row => row[0]).join(""), "..ABD");
 });
 
 test("the trie forgets removed words but keeps words built on the same letters", () => {

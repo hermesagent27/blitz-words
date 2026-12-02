@@ -24,13 +24,34 @@ export type ScoredWord = {
   path: PathStep[];
 };
 
-/**
- * Blitz Words scoring: a word's score is simply the number of tiles it uses,
- * so the largest possible words always win. The Qu tile counts as ONE tile.
- */
-function scoreLetters(tileCount: number): number {
-  return tileCount;
-}
+const LETTER_VALUES: Record<string, number> = {
+  a: 1,
+  b: 3,
+  c: 3,
+  d: 2,
+  e: 1,
+  f: 4,
+  g: 2,
+  h: 4,
+  i: 1,
+  j: 8,
+  k: 5,
+  l: 1,
+  m: 3,
+  n: 1,
+  o: 1,
+  p: 3,
+  q: 10,
+  r: 1,
+  s: 1,
+  t: 1,
+  u: 1,
+  v: 4,
+  w: 4,
+  x: 8,
+  y: 4,
+  z: 10,
+};
 
 class TrieNode {
   children: Map<string, TrieNode> = new Map();
@@ -102,14 +123,11 @@ function inBounds(r: number, c: number) {
 }
 
 /**
- * Find every valid word on the board, return them sorted by score (tile
- * count) desc then length desc. The path tracks its running tile-value sum
- * but the final Blitz Words score is the path length (number of tiles). The
- * Qu tile counts as ONE tile.
+ * Find every valid word on the board, sorted by score then length.
  * Tiles: BOARD_SIZE x BOARD_SIZE array of { letter }.
  * trie: pre-built dictionary trie.
  */
-function findWordPaths(tiles: Tile[][], trie: Trie): ScoredWord[] {
+function findWordPaths(tiles: Tile[][], trie: Trie, excluded: ReadonlySet<string> = new Set()): ScoredWord[] {
   const found: ScoredWord[] = [];
   const visited: boolean[][] = Array.from({ length: BOARD_SIZE }, () => Array.from<boolean>({ length: BOARD_SIZE }).fill(false));
 
@@ -118,23 +136,20 @@ function findWordPaths(tiles: Tile[][], trie: Trie): ScoredWord[] {
       return;
     const tile = tiles[r]![c]!;
     const letter = tile.letter.toLowerCase();
-    if (!/^(?:[a-z]|qu)$/.test(letter))
+    if (!/^[a-z]$/.test(letter))
       return;
-    let next: TrieNode | undefined = node;
-    for (const ch of letter === "q" ? "qu" : letter) {
-      next = next.children.get(ch);
-      if (!next)
-        return;
-    }
+    const next = node.children.get(letter);
+    if (!next)
+      return;
 
     const newPath = [...path, { row: r, col: c }];
 
-    if (next.isWord) {
-      const word = newPath.map((p) => {
-        const value = tiles[p.row]![p.col]!.letter.toLowerCase();
-        return value === "q" ? "qu" : value;
-      }).join("");
-      found.push({ word, score: scoreLetters(newPath.length), path: newPath });
+    if (next.isWord && newPath.length >= 3) {
+      const word = newPath.map(p => tiles[p.row]![p.col]!.letter.toLowerCase()).join("");
+      if (!excluded.has(word)) {
+        const sum = [...word].reduce((total, ch) => total + LETTER_VALUES[ch]!, 0);
+        found.push({ word, score: sum * (word.length - 2), path: newPath });
+      }
     }
 
     visited[r]![c] = true;
@@ -168,7 +183,7 @@ export function solveBoard(tiles: Tile[][], trie: Trie): ScoredWord[] {
   return Array.from(found.values());
 }
 
-function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
+function selectNonOverlappingWords(paths: ScoredWord[], limit: number): ScoredWord[] {
   const candidates: { mask: number; word: ScoredWord }[] = [];
   for (const word of paths) {
     const mask = word.path.reduce((bits, step) => bits | (1 << (step.row * BOARD_SIZE + step.col)), 0);
@@ -257,6 +272,8 @@ function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
   }
   function choose(start: number, available: number, used: Set<string>, selected: ScoredWord[]): ScoredWord[] {
     let best = orderForPlay(selected).length ? selected : [];
+    if (selected.length >= limit)
+      return best;
     for (let index = start; index < candidates.length; index++) {
       const candidate = candidates[index]!;
       if ((candidate.mask & available) !== candidate.mask || used.has(candidate.word.word))
@@ -275,12 +292,12 @@ function selectNonOverlappingWords(paths: ScoredWord[]): ScoredWord[] {
   return orderForPlay(choose(0, FULL_MASK, new Set<string>(), []));
 }
 
-/** Show long, non-overlapping words in a top-down order that survives gravity. */
-export function suggestedWords(tiles: Tile[][], trie: Trie): ScoredWord[] {
-  const paths = findWordPaths(tiles, trie);
+/** Maximize the score of up to four non-overlapping words playable under gravity. */
+export function suggestedWords(tiles: Tile[][], trie: Trie, excluded: ReadonlySet<string> = new Set()): ScoredWord[] {
+  const paths = findWordPaths(tiles, trie, excluded);
   if (!paths.length)
     return [];
-  return selectNonOverlappingWords(paths);
+  return selectNonOverlappingWords(paths, 4);
 }
 
 /**
@@ -334,9 +351,9 @@ export function predictPathPosition(path: PathStep[], playedBefore: PathStep[][]
 export function predictedBoards(tiles: Tile[][], words: ScoredWord[]): Tile[][][] {
   const boards: Tile[][][] = [];
   let current = tiles;
-  for (const word of words) {
+  for (const [index, word] of words.entries()) {
     boards.push(current);
-    current = applyGravity(current, word.path);
+    current = applyGravity(current, predictPathPosition(word.path, words.slice(0, index).map(previous => previous.path)));
   }
   return boards;
 }

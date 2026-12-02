@@ -4,44 +4,27 @@
 
 ## Blitz Words scanner
 
-The scanner captures camera snapshots every 500 ms, detects the tile grid,
-corrects perspective, and reads all 25 cells. When processing takes longer
-than 500 ms, older pending snapshots are discarded; consensus uses consecutive
-**processed** snapshots.
-
-A letter is confirmed after two matching reads. Reads require sufficient OCR
-confidence, except for a narrow capital I recognized by its shape.
-Previously confirmed letters survive a different single read or two unreadable
-reads; three consecutive unreadable reads clear the cell. Partial boards can
-show preliminary words. Once at least 21 letters are confirmed and there are
-suggestions, the app freezes that snapshot and its word paths while continuing
-to monitor the camera. After 2 seconds, or once the current word animations and
-speech finish if they take longer, it clears the board memory and starts reading
-a fresh board; confirming and locking that board can take longer than 2 seconds.
-With one or two suggested words, it can also refresh sooner
-after at least one confirmed tile changes on each suggested path. With more
-than two, it can refresh sooner when one suggested path changes. This happens
-even if a previously suggested word can be made again.
-If the board is temporarily hidden, the frozen snapshot stays visible until the
-timed refresh.
-The processed-snapshot counter shows that monitoring is continuing. The app
-pauses change tracking when a board appears obstructed or fewer than 21 tiles
-are readable. A suggested path only registers a change when all its tiles are
-readable and the changed letter is confirmed in consecutive scans.
+While acquiring a board, the scanner captures camera snapshots every 500 ms,
+detects the tile grid, corrects perspective, and reads all 25 cells. Older
+pending snapshots are discarded when processing is slow. A letter is confirmed
+after two matching reads; at least 21 confirmed, currently readable tiles are
+needed to lock a snapshot. The locked image stays on screen until **Refresh** is
+pressed and a new board is confirmed. No timed or automatic refresh occurs.
 Obstruction detection checks for large dark patches, not skin color, and may
 not recognize every hand or lighting condition.
 
-The scanner cannot tell that a replacement tile has the same letter as the
-previous tile. The timed refresh still clears the board memory in that case.
+Refresh marks all currently suggested words as played, so play them before
+pressing it. Played words are excluded from later suggestions until **New game**
+is selected in settings. This list is kept in memory for the current page session.
 
-The app prioritizes long, non-overlapping words, trying the largest first when
-that leaves a playable sequence; top-to-bottom position breaks ties. It
-simulates gravity after each word and only includes follow-up paths whose
-original letters remain adjacent.
-Replacement tiles are unknown and are not used in the plan. The numbered
-paths mark the original snapshot, so later paths can move as tiles fall; the
-two-and-a-half-second refresh can produce a new plan. Each word scores one point per
-tile it uses; a Q tile spells QU but counts as one tile.
+The app suggests up to four non-overlapping words to maximize their combined
+score, preferring higher-scoring words first when gravity permits. Each word
+scores the sum of its letter values multiplied by its length minus two. Q and U
+are separate tiles; Q is worth 10 points. Only words of at least three letters
+are playable. The solver simulates gravity and only includes follow-up paths
+whose original letters remain adjacent. Replacement tiles are unknown and are
+not used in the plan. The numbered paths mark the original snapshot, so later
+paths can move as tiles fall.
 Suggested paths have larger solid-color start markers.
 The camera or locked snapshot and suggested words fit within the available
 screen.
@@ -59,20 +42,17 @@ on an already locked board reads that board immediately. Otherwise it says
 "Speech enabled" while waiting for a board. Only words are spoken, with a
 300 ms pause between them and a speech rate of 0.9. Paths remain visible and
 are highlighted segment by segment as each word is spoken, or in order without
-speech when muted. Each highlight takes 150 ms for 2–4 letters, 250 ms for 5–7,
-and 450 ms for 8 or more. Muting stops speech and restarts the highlights
-silently; detecting a changed suggested path stops the previous speech and
-highlights. Timed refreshes of the same board do not repeat speech, but do
-replay its highlights. Speech is off initially because browsers may require a
+speech when muted. Muting stops speech and restarts the highlights silently.
+Speech is off initially because browsers may require a
 user gesture, and availability depends on the browser and installed voices.
 
 Run scanner and gravity checks with:
 
 ```bash
-node --experimental-strip-types --test scripts/test-scanner.mts scripts/test-gravity.mts
+node --experimental-strip-types --test scripts/test-blitz5x5.mts scripts/test-scanner.mts scripts/test-gravity.mts
 ```
 
-To test the eight photos, start the development server and sign in, then run
+To test the three 5x5 photos in `public`, start the development server and sign in, then run
 the following in that page's browser developer console. Replace the path with
 the absolute project path, using `/` in the URL:
 
@@ -80,13 +60,9 @@ the absolute project path, using `/` in the URL:
 await (await import("/_nuxt/@fs/C:/absolute/path/to/words/scripts/test-photos.ts")).testPhotos();
 ```
 
-The photo test checks two repeated still-image reads, the expected 16 letters,
-and OPERON as the best individual word. Note: the photo fixtures and this test
-came from the 4x4 version and currently assume a 4x4 board; they need
-reworking before they are meaningful for the 5x5 game. To run just the
-capital-I photo check, use `.testCapitalIPhoto()` instead of `.testPhotos()`
-in the command above. It does not replace testing with a moving camera, a
-real finger or real falling tiles.
+The photo test checks two repeated still-image reads, all 25 expected letters,
+and a known playable word on each board. It does not replace testing with a
+moving camera, a real finger or real falling tiles.
 
 ## Repository Structure
 

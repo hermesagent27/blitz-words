@@ -3,7 +3,7 @@ import type { Point } from "~/utils/boardGeometry";
 import type { ScoredWord, Tile } from "~/utils/solver";
 
 import { projectBoardPoint } from "~/utils/boardGeometry";
-import { createBoardConsensus, createWordChangeMonitor, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
+import { createBoardConsensus, currentConfirmedBoard, hasEnoughReadableTiles } from "~/utils/consensus";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
 import { BOARD_SIZE, predictedBoards, predictPathPosition, suggestedWords } from "~/utils/solver";
 import { createWordSpeech } from "~/utils/wordSpeech";
@@ -25,21 +25,20 @@ const processedSnapshots = ref(0);
 const detection = ref<Point[] | null>(null);
 const tiles = ref<Tile[][] | null>(null);
 const selectedWords = ref<ScoredWord[]>([]);
+const playedWords = new Set<string>();
+const settingsOpen = ref(false);
 const statusLine = ref("Starting…");
 const lastSignature = ref("");
 let lastSpokenSignature = "";
 const colors = ["#ef4444", "#facc15", "#16a34a", "#3b82f6"];
 const fallbackColor = "#000000";
 let scanTimer: ReturnType<typeof setInterval> | null = null;
-let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let completionTimer: ReturnType<typeof setTimeout> | null = null;
 let animationEndsAt = 0;
-let playbackActive = false;
-let refreshDue = false;
+let acquiring = true;
 let revision = 0;
 let working = false;
 let pending: { frame: HTMLCanvasElement; revision: number } | null = null;
-let monitor: ReturnType<typeof createWordChangeMonitor> | null = null;
 let speech: ReturnType<typeof createWordSpeech<SpeechSynthesisUtterance>> | null = null;
 const silentSequence = createSilentPathSequence(animateWord, finishPlayback);
 
@@ -56,11 +55,7 @@ function animateWord(index: number) {
 }
 
 function finishPlayback() {
-  playbackActive = false;
-  if (refreshDue && frozen.value && scanning.value) {
-    resetBoard();
-    captureSnapshot();
-  }
+  animationEndsAt = 0;
 }
 
 function finishSpokenPlayback(success: boolean) {
@@ -85,7 +80,6 @@ function stopSpeech() {
     clearTimeout(completionTimer);
   completionTimer = null;
   animationEndsAt = 0;
-  playbackActive = false;
   speech?.stop();
   animatedWords.value = [];
 }
@@ -93,7 +87,6 @@ function stopSpeech() {
 function startPlayback(spoken: boolean) {
   stopSpeech();
   animationRun.value++;
-  playbackActive = true;
   if (spoken && speech) {
     speechError.value = null;
     animateWord(0);
@@ -106,39 +99,34 @@ function startPlayback(spoken: boolean) {
 }
 
 function resetBoard() {
-  clearRefreshTimer();
   stopSpeech();
-  refreshDue = false;
+  acquiring = true;
+  scanning.value = scanTimer !== null;
   revision++;
   pending = null;
   consensus.reset();
-  frozen.value = null;
-  monitor = null;
   detection.value = null;
   tiles.value = null;
   selectedWords.value = [];
   lastSignature.value = "";
+  lastSpokenSignature = "";
   statusLine.value = "Looking for board…";
 }
 
-function clearRefreshTimer() {
-  if (refreshTimer !== null)
-    clearTimeout(refreshTimer);
-  refreshTimer = null;
+function refreshBoard() {
+  if (frozen.value && !acquiring) {
+    for (const word of selectedWords.value)
+      playedWords.add(word.word);
+  }
+  resetBoard();
+  captureSnapshot();
 }
 
-function scheduleBoardRefresh() {
-  clearRefreshTimer();
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null;
-    if (playbackActive) {
-      refreshDue = true;
-    }
-    else {
-      resetBoard();
-      captureSnapshot();
-    }
-  }, 2500);
+function newGame() {
+  playedWords.clear();
+  settingsOpen.value = false;
+  resetBoard();
+  captureSnapshot();
 }
 
 function toggleSpeech() {
@@ -149,11 +137,11 @@ function toggleSpeech() {
   if (!speechEnabled.value) {
     stopSpeech();
     lastSpokenSignature = "";
-    if (frozen.value)
+    if (frozen.value && !acquiring && selectedWords.value.length)
       startPlayback(false);
     return;
   }
-  if (frozen.value) {
+  if (frozen.value && !acquiring && selectedWords.value.length) {
     startPlayback(true);
   }
   else {
@@ -161,7 +149,6 @@ function toggleSpeech() {
   }
 }
 
-const settingsOpen = ref(false);
 const wordToRemove = ref("");
 const removingWord = ref(false);
 const removeWordMessage = ref<string | null>(null);
@@ -182,13 +169,8 @@ async function submitRemoveWord() {
       lastSignature.value = "";
       if (tiles.value) {
         solveCurrent(tiles.value);
-        if (frozen.value && selectedWords.value.length) {
-          monitor = createWordChangeMonitor(tiles.value, selectedWords.value);
+        if (frozen.value && !acquiring && selectedWords.value.length) {
           startPlayback(speechEnabled.value && !!speech);
-        }
-        else if (frozen.value) {
-          resetBoard();
-          captureSnapshot();
         }
       }
     }
@@ -206,7 +188,7 @@ function solveCurrent(board: Tile[][]) {
   if (signature === lastSignature.value)
     return;
   lastSignature.value = signature;
-  selectedWords.value = suggestedWords(board, trie.value).slice(0, 4);
+  selectedWords.value = suggestedWords(board, trie.value, playedWords);
 }
 
 /**
@@ -229,14 +211,14 @@ const predictedTiles = computed(() => {
   if (!tiles.value || !selectedWords.value.length)
     return [] as string[];
   return predictedBoards(tiles.value, selectedWords.value)
-    .map(board => board.map(row => row.map(tile => tile.letter === "Q" ? "QU" : tile.letter || "?").join(" ")).join(" / "));
+    .map(board => board.map(row => row.map(tile => tile.letter || "?").join(" ")).join(" / "));
 });
 
 function colorAt(index: number): string {
   return colors[index] ?? fallbackColor;
 }
 
-function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
+function lockSnapshot(frame: HTMLCanvasElement) {
   const canvas = snapshotEl.value;
   if (!canvas) {
     statusLine.value = "Unable to display snapshot";
@@ -251,36 +233,34 @@ function lockSnapshot(frame: HTMLCanvasElement, board: Tile[][]) {
   }
   context.drawImage(frame, 0, 0);
   frozen.value = { width: frame.width, height: frame.height };
-  monitor = createWordChangeMonitor(board, selectedWords.value);
-  statusLine.value = selectedWords.value.length > 2
-    ? "Board locked — refreshing shortly or when a suggested word changes"
-    : `Board locked — refreshing shortly (0/${selectedWords.value.length} suggested words changed)`;
-  scheduleBoardRefresh();
-  startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
+  acquiring = false;
+  scanning.value = false;
+  revision++;
+  pending = null;
+  statusLine.value = "Board locked — press Refresh to scan again";
+  if (selectedWords.value.length)
+    startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
 }
 
 function startScanning() {
   if (scanTimer)
     return;
-  scanning.value = true;
+  scanning.value = acquiring;
   scanTimer = setInterval(captureSnapshot, 500);
-  if (frozen.value)
-    scheduleBoardRefresh();
+  captureSnapshot();
 }
 
 function stopScanning() {
   if (scanTimer)
     clearInterval(scanTimer);
   scanTimer = null;
-  clearRefreshTimer();
-  refreshDue = false;
   scanning.value = false;
   revision++;
   pending = null;
 }
 
 function captureSnapshot() {
-  if (!cameraReady.value)
+  if (!cameraReady.value || !acquiring)
     return;
   const source = captureFrame();
   if (!source)
@@ -328,36 +308,18 @@ async function processSnapshots() {
         statusLine.value = frozen.value ? "Board obstructed — keeping snapshot" : "Board obstructed — waiting for a clear view";
         continue;
       }
-      if (frozen.value && !hasEnoughReadableTiles(result.tiles)) {
-        consensus.interrupt();
-        statusLine.value = "Waiting for a clear, readable board — keeping snapshot";
+      const board = consensus.update(result.tiles);
+      const currentBoard = currentConfirmedBoard(board, result.tiles);
+      if (frozen.value && !hasEnoughReadableTiles(currentBoard)) {
+        statusLine.value = `Reading board: ${currentBoard.flat().filter(tile => tile.letter).length}/25 confirmed — keeping snapshot`;
         continue;
       }
-      let board = consensus.update(result.tiles);
-      if (monitor) {
-        const progress = monitor.update(board, result.tiles);
-        if (!progress.complete) {
-          statusLine.value = progress.total > 2
-            ? "Board locked — refreshing shortly or when a suggested word changes"
-            : `Board locked — refreshing shortly (${progress.count}/${progress.total} suggested words changed)`;
-          continue;
-        }
-        clearRefreshTimer();
-        refreshDue = false;
-        stopSpeech();
-        lastSpokenSignature = "";
-        monitor = null;
-        frozen.value = null;
-        consensus.reset();
-        board = consensus.update(result.tiles);
-      }
       detection.value = result.corners;
-      const currentBoard = currentConfirmedBoard(board, result.tiles);
       solveCurrent(currentBoard);
       const count = currentBoard.flat().filter(tile => tile.letter).length;
       statusLine.value = `Reading board: ${count}/25 confirmed`;
-      if (hasEnoughReadableTiles(currentBoard) && selectedWords.value.length)
-        lockSnapshot(snapshot.frame, currentBoard);
+      if (hasEnoughReadableTiles(currentBoard))
+        lockSnapshot(snapshot.frame);
     }
   }
   finally {
@@ -414,6 +376,10 @@ onUnmounted(() => {
       </h1>
       <div class="flex gap-2 items-center">
         <span v-if="scanning" class="loading loading-spinner loading-sm text-primary" />
+        <button class="btn btn-primary" :disabled="!cameraReady" @click="refreshBoard">
+          <Icon name="tabler:refresh" />
+          Refresh
+        </button>
         <button
           class="btn btn-sm btn-ghost"
           :title="speechEnabled ? 'Mute spoken words' : 'Enable spoken words'"
@@ -444,6 +410,12 @@ onUnmounted(() => {
             v-if="settingsOpen"
             class="absolute right-0 top-full z-50 mt-1 w-64 rounded-lg border-2 border-base-300 bg-base-200 p-2 shadow-lg"
           >
+            <button class="btn btn-primary btn-block mb-3" @click="newGame">
+              New game
+            </button>
+            <p class="mb-2 text-xs text-base-content/70">
+              Clears the list of words played this game.
+            </p>
             <p class="text-sm font-semibold">
               Remove a word
             </p>
@@ -560,7 +532,7 @@ onUnmounted(() => {
           <span>{{ statusLine }}</span>
           <span>Processed snapshots: {{ processedSnapshots }}</span>
           <span v-if="tiles" class="font-mono" aria-label="Confirmed board">
-            {{ tiles.map(row => row.map(tile => tile.letter === "Q" ? "QU" : tile.letter || "?").join(" ")).join(" / ") }}
+            {{ tiles.map(row => row.map(tile => tile.letter || "?").join(" ")).join(" / ") }}
           </span>
         </div>
         <div v-if="cameraError || ocrError || dictionaryError || speechError" class="shrink-0 max-h-[20dvh] overflow-y-auto text-sm">

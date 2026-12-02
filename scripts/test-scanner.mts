@@ -10,8 +10,8 @@ import { solveBoard, suggestedWords, Trie } from "../app/utils/solver.ts";
 import { createWordSpeech } from "../app/utils/wordSpeech.ts";
 
 function board(rows: string[]) {
-  return rows.map((letters, row) =>
-    [...letters].map((letter, col) => ({ row, col, letter: letter === "." ? "" : letter })));
+  return Array.from({ length: 5 }, (_, row) =>
+    [...(rows[row] ?? "").padEnd(5, ".")].map((letter, col) => ({ row, col, letter: letter === "." ? "" : letter })));
 }
 
 function dictionary(...words: string[]) {
@@ -29,16 +29,16 @@ test("narrow I detection rejects short, off-center and irregular marks", () => {
   assert.equal(isNarrowI({ ...glyph, area: 60 }, 70), false);
 });
 
-test("Q consumes one tile but scores the spelled letters QU", () => {
+test("Q does not automatically include U", () => {
   const tiles = board(["QIT.", "....", "....", "...."]);
   const result = solveBoard(tiles, dictionary("quit", "qit"));
-  assert.deepEqual(result.map(word => [word.word, word.score, word.path.length]), [["quit", 4, 3]]);
+  assert.deepEqual(result.map(word => [word.word, word.score, word.path.length]), [["qit", 12, 3]]);
 });
 
-test("QU tile values count both spelled letters when ranking words", () => {
+test("multi-letter tiles do not represent separate Q and U", () => {
   const tiles = board([".IT.", "ABC.", "....", "...."]);
   tiles[0]![0]!.letter = "QU";
-  assert.deepEqual(suggestedWords(tiles, dictionary("quit", "abc")).map(word => [word.word, word.score]), [["quit", 4], ["abc", 3]]);
+  assert.deepEqual(suggestedWords(tiles, dictionary("quit", "abc")).map(word => [word.word, word.score]), [["abc", 7]]);
 });
 
 test("alternate paths leave room for non-overlapping words of the same length", () => {
@@ -52,7 +52,7 @@ test("alternate paths leave room for non-overlapping words of the same length", 
 test("four-letter boards show multiple words instead of one maximum word", () => {
   const tiles = board(["TONE", "CAT.", "....", "...."]);
   const result = suggestedWords(tiles, dictionary("tone", "to", "ne", "cat"));
-  assert.deepEqual(result.map(word => [word.word, word.score]), [["tone", 4], ["cat", 3]]);
+  assert.deepEqual(result.map(word => [word.word, word.score]), [["tone", 8], ["cat", 5]]);
   const cells = result.flatMap(word => word.path.map(step => `${step.row},${step.col}`));
   assert.equal(new Set(cells).size, cells.length);
 });
@@ -60,7 +60,7 @@ test("four-letter boards show multiple words instead of one maximum word", () =>
 test("five-letter boards show non-overlapping words", () => {
   const tiles = board(["ABCD", "EFGH", "IJKL", "...."]);
   const result = suggestedWords(tiles, dictionary("abcdh", "efgji", "abef", "cdg"));
-  assert.deepEqual(result.map(word => [word.word, word.score]), [["abcdh", 5], ["efgji", 5]]);
+  assert.deepEqual(result.map(word => [word.word, word.score]), [["efgji", 48], ["abcdh", 39]]);
   const cells = result.flatMap(word => word.path.map(step => `${step.row},${step.col}`));
   assert.equal(new Set(cells).size, cells.length);
 });
@@ -68,7 +68,7 @@ test("five-letter boards show non-overlapping words", () => {
 test("longest words are shown with other long non-overlapping words", () => {
   const tiles = board(["ABCD", "EFGH", "IJKL", "...."]);
   const result = suggestedWords(tiles, dictionary("abcdhl", "efgji", "ef", "gji"));
-  assert.deepEqual(result.map(word => [word.word, word.score]), [["abcdhl", 6], ["efgji", 5]]);
+  assert.deepEqual(result.map(word => [word.word, word.score]), [["abcdhl", 56], ["efgji", 48]]);
 });
 
 test("partial boards only use confirmed letters", () => {
@@ -104,11 +104,11 @@ test("an interrupted scan preserves confirmed letters but breaks consecutive vot
   assert.equal(consensus.update(b)[0]![0]!.letter, "B");
 });
 
-test("a snapshot needs 13 confirmed tiles that match the current reads", () => {
-  const confirmed = board(["ABCD", "EFGH", "IJKL", "M..."]);
+test("a snapshot needs 21 confirmed tiles that match the current reads", () => {
+  const confirmed = board(["ABCDE", "FGHIJ", "KLMNO", "PQRST", "U...."]);
   assert.equal(hasEnoughReadableTiles(confirmed), true);
-  assert.equal(hasEnoughReadableTiles(board(["ABCD", "EFGH", "IJKL", "...."])), false);
-  assert.equal(hasEnoughReadableTiles(currentConfirmedBoard(confirmed, board(["ABCD", "EFGH", "IJKL", "X..."]))), false);
+  assert.equal(hasEnoughReadableTiles(board(["ABCDE", "FGHIJ", "KLMNO", "PQRST", "....."])), false);
+  assert.equal(hasEnoughReadableTiles(currentConfirmedBoard(confirmed, board(["ABCDE", "FGHIJ", "KLMNO", "PQRST", "X...."]))), false);
 });
 
 test("dark obstructions block a board, but skin-colored tiles and small glyphs do not", () => {
@@ -191,12 +191,12 @@ test("overlay projection follows perspective rather than bilinear interpolation"
 test("path segments share the whole-word duration based on spelled length", () => {
   const from = { x: 0, y: 0 };
   const to = { x: 3, y: 4 };
-  for (const [word, segmentCount, totalDuration] of [["at", 1, 150], ["quit", 2, 150], ["quite", 3, 250], ["seventh", 6, 250], ["eighteen", 7, 450]] as const) {
+  for (const [word, segmentCount, totalDuration] of [["at", 1, 450], ["quit", 2, 450], ["quite", 3, 550], ["seventh", 6, 550], ["eighteen", 7, 750]] as const) {
     const segmentIndex = segmentCount - 1;
     const duration = totalDuration / segmentCount;
     const style = pathLineStyle(word, segmentCount, segmentIndex, from, to);
     assert.equal(style.strokeDashoffset, 5);
-    assert.equal(style.animation, `draw-path-line ${duration}ms linear ${duration * segmentIndex}ms forwards, fade-path-line 150ms linear ${totalDuration}ms forwards`);
+    assert.equal(style.animation, `draw-path-line ${duration}ms linear ${duration * segmentIndex}ms forwards`);
   }
 });
 
@@ -206,7 +206,7 @@ test("silent paths animate in order and cancel when replaced", (t) => {
   const sequence = createSilentPathSequence(index => actions.push(index), () => actions.push("done"));
   sequence.start(["quit", "seventh"]);
   assert.deepEqual(actions, [0]);
-  t.mock.timers.tick(449);
+  t.mock.timers.tick(749);
   assert.deepEqual(actions, [0]);
   t.mock.timers.tick(1);
   assert.deepEqual(actions, [0, 1]);
@@ -214,7 +214,7 @@ test("silent paths animate in order and cancel when replaced", (t) => {
   t.mock.timers.tick(1000);
   assert.deepEqual(actions, [0, 1]);
   sequence.start(["eighteen"]);
-  t.mock.timers.tick(599);
+  t.mock.timers.tick(899);
   assert.deepEqual(actions, [0, 1, 0]);
   t.mock.timers.tick(1);
   assert.deepEqual(actions, [0, 1, 0, "done"]);

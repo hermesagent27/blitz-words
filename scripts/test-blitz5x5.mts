@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyGravity, BOARD_SIZE, predictPathPosition, suggestedWords, Trie } from "../app/utils/solver.ts";
+import { applyGravity, BOARD_SIZE, predictPathPosition, solveBoard, suggestedWords, Trie } from "../app/utils/solver.ts";
 
 function board(rows: string[]) {
   assert.equal(rows.length, BOARD_SIZE, "test board rows must match BOARD_SIZE");
@@ -26,19 +26,41 @@ test("board size is 5 tiles per side", () => {
   assert.equal(BOARD_SIZE, 5);
 });
 
-test("score is the number of tiles in the word (largest word wins)", () => {
-  // A straight 5-tile column word beats any 4-tile word.
-  const tiles = board([
-    "ABCDE",
-    "FGHIJ",
-    "KLMNO",
-    "PQRST",
-    "UVWXY",
+test("scores letter values multiplied by length minus two", () => {
+  const tiles = board(["SPACE", "...S.", ".....", ".....", "....."]);
+  const words = solveBoard(tiles, dictionary("ace", "pace", "space", "spaces"));
+  assert.deepEqual(words.map(({ word, score }) => [word, score]), [
+    ["spaces", 40],
+    ["space", 27],
+    ["pace", 16],
+    ["ace", 5],
   ]);
-  const words = suggestedWords(tiles, dictionary("afkpu", "bcd", "zyxw"));
-  assert.deepEqual(words[0]!.word, "afkpu");
-  assert.equal(words[0]!.score, 5);
-  assert.ok(words.every(word => word.score === word.path.length), "score equals tile count for every suggested word");
+});
+
+test("Q and U require separate tiles and Q is worth ten points", () => {
+  const tiles = board(["QUIT.", ".....", ".....", ".....", "....."]);
+  assert.deepEqual(solveBoard(tiles, dictionary("quit", "qit")).map(({ word, score }) => [word, score]), [["quit", 26]]);
+  tiles[0]![1]!.letter = "";
+  assert.deepEqual(solveBoard(tiles, dictionary("quit")), []);
+});
+
+test("a shorter word with a higher score ranks above a longer word", () => {
+  const tiles = board(["QUIZ.", ".....", "STONE", ".....", "....."]);
+  const words = solveBoard(tiles, dictionary("quiz", "stone"));
+  assert.deepEqual(words.map(({ word, score }) => [word, score]), [["quiz", 44], ["stone", 15]]);
+});
+
+test("suggestions exclude played words and limit the complete plan to four", () => {
+  const tiles = board(["CAT..", "DOG..", "HEN..", "PIG..", "COW.."]);
+  const trie = dictionary("cat", "dog", "hen", "pig", "cow");
+  const first = suggestedWords(tiles, trie);
+  assert.equal(first.length, 4);
+  const played = new Set(first.map(word => word.word));
+  const remaining = suggestedWords(tiles, trie, played);
+  assert.equal(remaining.length, 1);
+  assert.equal(played.has(remaining[0]!.word), false);
+  played.clear();
+  assert.equal(suggestedWords(tiles, trie).length, 4);
 });
 
 test("a smaller word leads when playing it first sets up the larger one", () => {
@@ -68,7 +90,7 @@ test("gravity drops survivors and blanks the top on a 5x5 board", () => {
     { row: 2, col: 0 },
   ]);
   // col 0 keeps rows 0,1,3 (A,F,P) stacked at the bottom, blanks on top.
-  assert.deepEqual(letters(result).map(row => row[0]).join(""), [".", ".", "A", "F", "P"].map(String).join("") as unknown as string[]);
+  assert.equal(letters(result).map(row => row[0]).join(""), "..AFP");
   assert.equal(result[4]![0]!.letter, "P");
   assert.equal(result[3]![0]!.letter, "F");
   assert.equal(result[2]![0]!.letter, "A");
@@ -114,12 +136,12 @@ const example = board([
   "REALL",
 ]);
 
-test("example 5x5 board: largest words win and stay adjacent", () => {
+test("example 5x5 board: high-scoring words stay adjacent", () => {
   const words = suggestedWords(example, dictionary("real", "word", "tuip", "reall"));
-  // REALL (5 tiles, bottom row) beats plain REAL because largest word wins.
-  assert.equal(words[0]!.word, "reall");
-  assert.equal(words[0]!.score, 5);
-  assert.deepEqual(words[0]!.path, [
+  const reall = words.find(word => word.word === "reall");
+  assert.ok(reall);
+  assert.equal(reall.score, 15);
+  assert.deepEqual(reall.path, [
     { row: 4, col: 0 },
     { row: 4, col: 1 },
     { row: 4, col: 2 },
@@ -128,7 +150,6 @@ test("example 5x5 board: largest words win and stay adjacent", () => {
   ]);
   // WORD is reachable diagonally: W(0,0) O(1,0) R(1,1) D(0,2).
   assert.ok(words.some(word => word.word === "word"), "finds WORD zig-zagging diagonally");
-  assert.ok(words.every(word => word.score === word.path.length));
   for (const word of words) {
     for (let i = 1; i < word.path.length; i++) {
       const dr = Math.abs(word.path[i]!.row - word.path[i - 1]!.row);
