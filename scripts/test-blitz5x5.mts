@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { applyGravity, BOARD_SIZE, predictPathPosition, solveBoard, suggestedWords, Trie } from "../app/utils/solver.ts";
@@ -172,4 +173,17 @@ test("example 5x5 board: gravity after playing REAL drops letters cleanly", () =
   ]);
   // Column 4 untouched by that path.
   assert.deepEqual(letters(after).map(row => row[4]).join(""), "GTUYL");
+});
+
+test("suggestedWords stays fast on a dense board with the full dictionary", () => {
+  const trie = new Trie();
+  for (const line of readFileSync(new URL("../public/dict/words.txt", import.meta.url), "utf8").split("\n")) {
+    const word = line.trim();
+    if (word.length >= 3)
+      trie.insert(word);
+  }
+  const started = Date.now();
+  const words = suggestedWords(board(["SEARS", "TALEP", "ARTSE", "IRLEE", "EEEEE"]), trie);
+  assert.ok(Date.now() - started < 2000, "solver should not block for seconds");
+  assert.equal(words.map(({ word }) => word).join(","), "sleepers,eerie,startle");
 });

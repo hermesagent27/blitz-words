@@ -1,45 +1,186 @@
-import type { Worker } from "tesseract.js";
+import type { Scheduler } from "tesseract.js";
 
 import type { Point } from "~/utils/boardGeometry";
+import type { FrameData, GlyphSession } from "~/utils/ocrCore";
 import type { Tile } from "~/utils/solver";
+import type { OcrRequest, OcrResponse } from "~/workers/ocr.worker";
 
-import { isBoardObstructed } from "~/utils/boardObstruction";
-import { detectBoardCorners } from "~/utils/detectBoard";
-import { isNarrowI } from "~/utils/ocrGlyph";
+import { analyzeFrame, GLYPH_ATTEMPTS } from "~/utils/ocrCore";
+import { timed } from "~/utils/perf";
 import { BOARD_SIZE } from "~/utils/solver";
 
-let cvLoading: Promise<unknown> | null = null;
-let workerLoading: Promise<Worker> | null = null;
+type DistributiveOmit<T, K extends keyof any> = T extends unknown ? Omit<T, K> : never;
 
-async function getCv() {
-  if (!cvLoading) {
-    cvLoading = import("@techstark/opencv-js").then(mod => mod.default ?? mod).catch((error: unknown) => {
-      cvLoading = null;
-      throw error;
-    });
-  }
-  return await cvLoading;
+const MIN_CONFIDENCE = 55;
+const RECOGNIZERS = 2;
+
+/** One detected board whose cell glyphs can be fetched lazily. */
+type Detection = {
+  corners: Point[];
+  obstructed: boolean;
+  glyphs: boolean[];
+  narrowI: boolean[];
+  variant: (row: number, col: number, attempt: number) => Promise<FrameData | null>;
+  release: () => Promise<void>;
+};
+
+let cvLoading: Promise<Record<string, any>> | null = null;
+let schedulerLoading: Promise<Scheduler> | null = null;
+let ocrWorker: Worker | null = null;
+let workerUnavailable = typeof Worker === "undefined";
+let nextRequestId = 0;
+const pending = new Map<number, { resolve: (value: OcrResponse) => void; reject: (reason: Error) => void }>();
+
+function getCv() {
+  cvLoading ??= import("@techstark/opencv-js").then(mod => (mod.default ?? mod) as Record<string, any>).catch((error: unknown) => {
+    cvLoading = null;
+    throw error;
+  });
+  return cvLoading;
 }
 
-async function getWorker(): Promise<Worker> {
-  if (!workerLoading) {
-    workerLoading = import("tesseract.js").then(async ({ createWorker, PSM }) => {
+function getScheduler(): Promise<Scheduler> {
+  schedulerLoading ??= import("tesseract.js").then(async ({ createScheduler, createWorker, PSM }) => {
+    const scheduler = createScheduler();
+    const workers = await Promise.all(Array.from({ length: RECOGNIZERS }, async () => {
       const worker = await createWorker("eng");
       await worker.setParameters({
         tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
         tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
       });
       return worker;
-    }).catch((error: unknown) => {
-      workerLoading = null;
-      throw error;
-    });
-  }
-  return await workerLoading;
+    }));
+    for (const worker of workers)
+      scheduler.addWorker(worker);
+    return scheduler;
+  }).catch((error: unknown) => {
+    schedulerLoading = null;
+    throw error;
+  });
+  return schedulerLoading;
 }
 
-const MIN_CONFIDENCE = 55;
-const WARP_SIZE = 400;
+function failWorker(error: Error) {
+  workerUnavailable = true;
+  ocrWorker?.terminate();
+  ocrWorker = null;
+  for (const entry of pending.values())
+    entry.reject(error);
+  pending.clear();
+}
+
+function callWorker(request: DistributiveOmit<OcrRequest, "id">, transfer: Transferable[] = []): Promise<OcrResponse> {
+  const id = nextRequestId++;
+  if (!ocrWorker) {
+    ocrWorker = new Worker(new URL("../workers/ocr.worker.ts", import.meta.url), { type: "module" });
+    ocrWorker.onmessage = (event: MessageEvent<OcrResponse>) => {
+      const entry = pending.get(event.data.id);
+      pending.delete(event.data.id);
+      entry?.resolve(event.data);
+    };
+    ocrWorker.onerror = event => failWorker(new Error(event.message || "OCR worker failed"));
+  }
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    ocrWorker!.postMessage({ ...request, id }, transfer);
+  });
+}
+
+async function detectInWorker(frame: FrameData): Promise<Detection | null> {
+  const response = await callWorker({ type: "detect", frame }, [frame.data.buffer]);
+  if (!response.ok)
+    throw new Error(response.error);
+  if (!("found" in response) || !response.found)
+    return null;
+  return {
+    corners: response.corners,
+    obstructed: response.obstructed,
+    glyphs: response.probes.map(probe => probe.glyph),
+    narrowI: response.probes.map(probe => probe.narrowI),
+    async variant(row, col, attempt) {
+      const reply = await callWorker({ type: "variant", row, col, attempt });
+      if (!reply.ok)
+        throw new Error(reply.error);
+      return "variant" in reply ? reply.variant : null;
+    },
+    async release() {
+      if (ocrWorker)
+        await callWorker({ type: "release" }).catch(() => {});
+    },
+  };
+}
+
+async function detectInline(frame: FrameData): Promise<Detection | null> {
+  const analysis = analyzeFrame(await getCv(), frame);
+  if (!analysis)
+    return null;
+  if (analysis.obstructed)
+    return { corners: analysis.corners, obstructed: true, glyphs: [], narrowI: [], variant: async () => null, release: async () => {} };
+  const session: GlyphSession = analysis.session;
+  const probes = session.probes();
+  return {
+    corners: analysis.corners,
+    obstructed: false,
+    glyphs: probes.map(probe => probe.glyph),
+    narrowI: probes.map(probe => probe.narrowI),
+    // Yield so inline fallback work does not starve rendering between cells.
+    variant: async (row, col, attempt) => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return session.variant(row, col, attempt);
+    },
+    release: async () => session.dispose(),
+  };
+}
+
+async function detect(frame: FrameData): Promise<Detection | null> {
+  if (!workerUnavailable) {
+    // The worker takes ownership of the pixels, so keep a copy for the inline fallback.
+    const backup = { ...frame, data: new Uint8ClampedArray(frame.data) };
+    try {
+      return await detectInWorker(frame);
+    }
+    catch (error) {
+      console.warn("OCR worker failed; falling back to the main thread", error);
+      failWorker(error instanceof Error ? error : new Error(String(error)));
+      return await detectInline(backup);
+    }
+  }
+  return await detectInline(frame);
+}
+
+const freeCanvases: HTMLCanvasElement[] = [];
+
+async function recognize(image: FrameData): Promise<{ text: string; confidence: number }> {
+  const canvas = freeCanvases.pop() ?? document.createElement("canvas");
+  canvas.width = image.width;
+  canvas.height = image.height;
+  try {
+    const context = canvas.getContext("2d");
+    if (!context)
+      throw new Error("Unable to create OCR canvas");
+    context.putImageData(new ImageData(image.data as Uint8ClampedArray<ArrayBuffer>, image.width, image.height), 0, 0);
+    const { data } = await (await getScheduler()).addJob("recognize", canvas);
+    return { text: data.text.trim().toUpperCase(), confidence: data.confidence };
+  }
+  finally {
+    freeCanvases.push(canvas);
+  }
+}
+
+async function readCell(detection: Detection, row: number, col: number): Promise<string> {
+  const index = row * BOARD_SIZE + col;
+  if (!detection.glyphs[index])
+    return "";
+  for (let attempt = 0; attempt < GLYPH_ATTEMPTS.length; attempt++) {
+    const image = await detection.variant(row, col, attempt);
+    if (!image)
+      break;
+    const { text, confidence } = await recognize(image);
+    if (confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
+      return text;
+  }
+  return detection.narrowI[index] ? "I" : "";
+}
 
 export type GridDetectionResult
   = | { corners: Point[]; obstructed: true }
@@ -53,51 +194,25 @@ export function useOcr() {
     processing.value = true;
     error.value = null;
     try {
-      const cv = await getCv() as Record<string, any>;
-      const scale = Math.min(1, 1600 / Math.max(source.width, source.height));
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.round(source.width * scale);
-      canvas.height = Math.round(source.height * scale);
-      const context = canvas.getContext("2d");
+      const context = source.getContext("2d");
       if (!context)
-        throw new Error("Unable to create OCR canvas");
-      context.drawImage(source, 0, 0, canvas.width, canvas.height);
-      const corners = detectBoardCorners(cv, canvas);
-      if (!corners)
+        throw new Error("Unable to read the camera frame");
+      const image = context.getImageData(0, 0, source.width, source.height);
+      const detection = await timed("detect", () => detect({ data: image.data, width: image.width, height: image.height }));
+      if (!detection)
         return null;
-
-      const src = cv.imread(canvas);
-      const color = new cv.Mat();
-      const warped = new cv.Mat();
-      const from = cv.matFromArray(4, 1, cv.CV_32FC2, corners.flatMap(p => [p.x, p.y]));
-      const to = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, WARP_SIZE, 0, WARP_SIZE, WARP_SIZE, 0, WARP_SIZE]);
-      const transform = cv.getPerspectiveTransform(from, to);
       try {
-        cv.warpPerspective(src, color, transform, new cv.Size(WARP_SIZE, WARP_SIZE), cv.INTER_LINEAR);
-        const fullCorners = corners.map(p => ({ x: p.x / scale, y: p.y / scale }));
-        if (isBoardObstructed(color.data, WARP_SIZE))
-          return { corners: fullCorners, obstructed: true };
-        cv.cvtColor(color, warped, cv.COLOR_RGBA2GRAY);
-        const tiles: Tile[][] = [];
-        for (let row = 0; row < BOARD_SIZE; row++) {
-          const cells: Tile[] = [];
-          for (let col = 0; col < BOARD_SIZE; col++)
-            cells.push({ row, col, letter: await extractCellLetter(cv, warped, row, col) });
-          tiles.push(cells);
-        }
-        return {
-          tiles,
-          corners: fullCorners,
-          obstructed: false,
-        };
+        if (detection.obstructed)
+          return { corners: detection.corners, obstructed: true };
+        const letters = await timed("ocr", () => Promise.all(
+          Array.from({ length: BOARD_SIZE * BOARD_SIZE }, (_, index) => readCell(detection, Math.floor(index / BOARD_SIZE), index % BOARD_SIZE)),
+        ));
+        const tiles: Tile[][] = Array.from({ length: BOARD_SIZE }, (_, row) =>
+          Array.from({ length: BOARD_SIZE }, (_, col) => ({ row, col, letter: letters[row * BOARD_SIZE + col]! })));
+        return { tiles, corners: detection.corners, obstructed: false };
       }
       finally {
-        src.delete();
-        color.delete();
-        warped.delete();
-        from.delete();
-        to.delete();
-        transform.delete();
+        await detection.release();
       }
     }
     catch (e: unknown) {
@@ -106,78 +221,6 @@ export function useOcr() {
     }
     finally {
       processing.value = false;
-    }
-  }
-
-  async function extractCellLetter(cv: Record<string, any>, warped: any, row: number, col: number): Promise<string> {
-    const cellSize = WARP_SIZE / BOARD_SIZE;
-    const inset = Math.floor(cellSize * 0.15);
-    const inner = cellSize - inset * 2;
-    const cell = warped.roi(new cv.Rect(col * cellSize + inset, row * cellSize + inset, inner, inner));
-    const binary = new cv.Mat();
-    const labels = new cv.Mat();
-    const stats = new cv.Mat();
-    const centroids = new cv.Mat();
-    try {
-      cv.threshold(cell, binary, 0, 255, cv.THRESH_BINARY_INV | cv.THRESH_OTSU);
-      const count = cv.connectedComponentsWithStats(binary, labels, stats, centroids, 8, cv.CV_32S);
-      let best: { x: number; y: number; width: number; height: number; area: number; centerX: number; distance: number } | null = null;
-      for (let i = 1; i < count; i++) {
-        const x = stats.intPtr(i, 0)[0] as number;
-        const y = stats.intPtr(i, 1)[0] as number;
-        const width = stats.intPtr(i, 2)[0] as number;
-        const height = stats.intPtr(i, 3)[0] as number;
-        const area = stats.intPtr(i, 4)[0] as number;
-        const cx = centroids.doublePtr(i, 0)[0] as number;
-        const cy = centroids.doublePtr(i, 1)[0] as number;
-        const distance = Math.hypot(cx - inner / 2, cy - inner / 2);
-        const narrowI = isNarrowI({ width, height, area, centerX: cx }, inner);
-        if ((!narrowI && area < inner * inner * 0.025) || area > inner * inner * 0.7
-          || (!narrowI && width < inner * 0.12) || height < inner * 0.15
-          || width > inner * 0.9 || height > inner * 0.9 || distance > inner * 0.35) {
-          continue;
-        }
-        if (!best || distance < best.distance)
-          best = { x, y, width, height, area, centerX: cx, distance };
-      }
-      if (!best)
-        return "";
-
-      const blob = cell.roi(new cv.Rect(best.x, best.y, best.width, best.height));
-      try {
-        for (const [padding, factor] of [[2, 2], [10, 3], [2, 1], [8, 2], [15, 2], [8, 3]] as const) {
-          const padded = new cv.Mat();
-          const scaled = new cv.Mat();
-          try {
-            cv.copyMakeBorder(blob, padded, padding, padding, padding, padding, cv.BORDER_CONSTANT, new cv.Scalar(255));
-            cv.resize(padded, scaled, new cv.Size(padded.cols * factor, padded.rows * factor), 0, 0, cv.INTER_CUBIC);
-            cv.threshold(scaled, scaled, 0, 255, cv.THRESH_BINARY | cv.THRESH_OTSU);
-            const canvas = document.createElement("canvas");
-            canvas.width = scaled.cols;
-            canvas.height = scaled.rows;
-            cv.imshow(canvas, scaled);
-            const { data } = await (await getWorker()).recognize(canvas);
-            const text = data.text.trim().toUpperCase();
-            if (data.confidence >= MIN_CONFIDENCE && /^[A-Z]$/.test(text))
-              return text;
-          }
-          finally {
-            padded.delete();
-            scaled.delete();
-          }
-        }
-        return isNarrowI(best, inner) ? "I" : "";
-      }
-      finally {
-        blob.delete();
-      }
-    }
-    finally {
-      cell.delete();
-      binary.delete();
-      labels.delete();
-      stats.delete();
-      centroids.delete();
     }
   }
 

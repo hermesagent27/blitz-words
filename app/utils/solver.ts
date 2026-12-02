@@ -183,7 +183,14 @@ export function solveBoard(tiles: Tile[][], trie: Trie): ScoredWord[] {
   return Array.from(found.values());
 }
 
-function selectNonOverlappingWords(paths: ScoredWord[], limit: number): ScoredWord[] {
+const DEFAULT_SOLVE_BUDGET_MS = 3000;
+
+export type SolveOptions = {
+  /** Wall-clock cap for the search; the best selection found so far is returned on expiry. */
+  budgetMs?: number;
+};
+
+function selectNonOverlappingWords(paths: ScoredWord[], limit: number, options: SolveOptions = {}): ScoredWord[] {
   const candidates: { mask: number; word: ScoredWord }[] = [];
   for (const word of paths) {
     const mask = word.path.reduce((bits, step) => bits | (1 << (step.row * BOARD_SIZE + step.col)), 0);
@@ -270,34 +277,50 @@ function selectNonOverlappingWords(paths: ScoredWord[], limit: number): ScoredWo
     }
     return false;
   }
-  function choose(start: number, available: number, used: Set<string>, selected: ScoredWord[]): ScoredWord[] {
-    let best = orderForPlay(selected).length ? selected : [];
-    if (selected.length >= limit)
-      return best;
+  const deadline = Date.now() + (options.budgetMs ?? DEFAULT_SOLVE_BUDGET_MS);
+  let best: ScoredWord[] = [];
+  let bestTotal = 0;
+  let steps = 0;
+  let expired = false;
+
+  // Candidates are sorted by score, so no later candidate can add more than the
+  // current one. Branches that cannot reach the best total are cut; ties are
+  // still explored so tie-breaking matches an exhaustive search.
+  function choose(start: number, available: number, used: Set<string>, selected: ScoredWord[], total: number) {
+    const slots = limit - selected.length;
+    if (slots <= 0)
+      return;
     for (let index = start; index < candidates.length; index++) {
+      if ((++steps & 1023) === 0 && Date.now() > deadline)
+        expired = true;
+      if (expired)
+        return;
       const candidate = candidates[index]!;
+      if (total + candidate.word.score * slots < bestTotal)
+        break;
       if ((candidate.mask & available) !== candidate.mask || used.has(candidate.word.word))
         continue;
       const selection = [...selected, candidate.word];
-      used.add(candidate.word.word);
-      const result = choose(index + 1, available ^ candidate.mask, used, selection);
-      used.delete(candidate.word.word);
-      if (result.length >= selection.length) {
-        if (isBetter(result, best))
-          best = result;
+      const selectionTotal = total + candidate.word.score;
+      if (selectionTotal >= bestTotal && (!best.length || isBetter(selection, best)) && orderForPlay(selection).length) {
+        best = selection;
+        bestTotal = selectionTotal;
       }
+      used.add(candidate.word.word);
+      choose(index + 1, available ^ candidate.mask, used, selection, selectionTotal);
+      used.delete(candidate.word.word);
     }
-    return best;
   }
-  return orderForPlay(choose(0, FULL_MASK, new Set<string>(), []));
+  choose(0, FULL_MASK, new Set<string>(), [], 0);
+  return orderForPlay(best);
 }
 
 /** Maximize the score of up to four non-overlapping words playable under gravity. */
-export function suggestedWords(tiles: Tile[][], trie: Trie, excluded: ReadonlySet<string> = new Set()): ScoredWord[] {
+export function suggestedWords(tiles: Tile[][], trie: Trie, excluded: ReadonlySet<string> = new Set(), options: SolveOptions = {}): ScoredWord[] {
   const paths = findWordPaths(tiles, trie, excluded);
   if (!paths.length)
     return [];
-  return selectNonOverlappingWords(paths, 4);
+  return selectNonOverlappingWords(paths, 4, options);
 }
 
 /**
