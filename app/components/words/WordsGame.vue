@@ -4,7 +4,7 @@ import type { ScoredWord, Tile } from "~/utils/solver";
 
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
-import { BOARD_SIZE, predictedBoards, predictPathPosition, suggestedWords } from "~/utils/solver";
+import { BOARD_SIZE, predictPathPosition, suggestedWords } from "~/utils/solver";
 import { createWordSpeech } from "~/utils/wordSpeech";
 
 const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
@@ -37,11 +37,12 @@ let acquiring = true;
 let revision = 0;
 let working = false;
 const SNAPSHOTS_PER_REFRESH = 3;
-const queue: { frame: HTMLCanvasElement; revision: number }[] = [];
+const MIN_LOCK_LETTERS = 19;
+let captureCanvas: HTMLCanvasElement | null = null;
+let goodCanvas: HTMLCanvasElement | null = null;
+let hasGoodFrame = false;
 let reads: Tile[][][] = [];
-let lastGoodFrame: HTMLCanvasElement | null = null;
 let lastCorners: Point[] | null = null;
-let snapshotsTaken = 0;
 let processedThisRound = 0;
 let speech: ReturnType<typeof createWordSpeech<SpeechSynthesisUtterance>> | null = null;
 const silentSequence = createSilentPathSequence(animateWord, finishPlayback);
@@ -107,11 +108,9 @@ function resetBoard() {
   acquiring = true;
   scanning.value = scanTimer !== null;
   revision++;
-  queue.length = 0;
   reads = [];
-  lastGoodFrame = null;
+  hasGoodFrame = false;
   lastCorners = null;
-  snapshotsTaken = 0;
   processedThisRound = 0;
   detection.value = null;
   tiles.value = null;
@@ -214,14 +213,6 @@ const paths = computed(() => {
       .map(step => projectBoardPoint(corners, (step.col + 0.5) / BOARD_SIZE, (step.row + 0.5) / BOARD_SIZE)));
 });
 
-/** Predicted letters for the board right before each play; drives the board read-out. */
-const predictedTiles = computed(() => {
-  if (!tiles.value || !selectedWords.value.length)
-    return [] as string[];
-  return predictedBoards(tiles.value, selectedWords.value)
-    .map(board => board.map(row => row.map(tile => tile.letter || "?").join(" ")).join(" / "));
-});
-
 function colorAt(index: number): string {
   return colors[index] ?? fallbackColor;
 }
@@ -244,7 +235,6 @@ function lockSnapshot(frame: HTMLCanvasElement) {
   acquiring = false;
   scanning.value = false;
   revision++;
-  queue.length = 0;
   statusLine.value = "Board locked — press Refresh to scan again";
   if (selectedWords.value.length)
     startPlayback(speechEnabled.value && !!speech && lastSpokenSignature !== lastSignature.value);
@@ -264,7 +254,6 @@ function stopScanning() {
   scanTimer = null;
   scanning.value = false;
   revision++;
-  queue.length = 0;
 }
 
 function voteBoard(boards: Tile[][][]): Tile[][] {
@@ -288,62 +277,64 @@ function voteBoard(boards: Tile[][][]): Tile[][] {
 }
 
 function finishAcquisition() {
-  if (!acquiring || !lastGoodFrame || !reads.length) {
-    acquiring = true;
-    scanning.value = false;
-    statusLine.value = ocrError.value ? "Scan failed — press Refresh" : "Board not visible — press Refresh";
+  const board = voteBoard(reads);
+  const letters = board.flat().filter(tile => tile.letter).length;
+  if (!hasGoodFrame || !goodCanvas || letters < MIN_LOCK_LETTERS) {
+    statusLine.value = `Only ${letters}/25 letters read (need ${MIN_LOCK_LETTERS}) — retaking snapshots`;
+    reads = [];
+    hasGoodFrame = false;
+    processedThisRound = 0;
     return;
   }
-  const board = voteBoard(reads);
   detection.value = lastCorners;
   solveCurrent(board);
-  lockSnapshot(lastGoodFrame);
+  lockSnapshot(goodCanvas);
 }
 
-function captureSnapshot() {
-  if (!cameraReady.value || !acquiring || snapshotsTaken >= SNAPSHOTS_PER_REFRESH)
+function copyFrame(source: HTMLCanvasElement, target: HTMLCanvasElement | null): HTMLCanvasElement | null {
+  const canvas = target ?? document.createElement("canvas");
+  if (canvas.width !== source.width || canvas.height !== source.height) {
+    canvas.width = source.width;
+    canvas.height = source.height;
+  }
+  const context = canvas.getContext("2d");
+  if (!context)
+    return null;
+  context.drawImage(source, 0, 0);
+  return canvas;
+}
+
+async function captureSnapshot() {
+  if (!cameraReady.value || !acquiring || working)
     return;
   const source = captureFrame();
   if (!source)
     return;
-  const frame = document.createElement("canvas");
-  frame.width = source.width;
-  frame.height = source.height;
-  const context = frame.getContext("2d");
-  if (!context) {
+  captureCanvas = copyFrame(source, captureCanvas);
+  if (!captureCanvas) {
     statusLine.value = "Unable to capture snapshot";
     return;
   }
-  context.drawImage(source, 0, 0);
-  snapshotsTaken++;
-  queue.push({ frame, revision });
-  void processSnapshots();
-}
-
-async function processSnapshots() {
-  if (working)
-    return;
   working = true;
+  const snapshotRevision = revision;
   try {
-    while (queue.length) {
-      const snapshot = queue.shift()!;
-      const result = await detectGrid(snapshot.frame);
-      if (snapshot.revision !== revision)
-        continue;
-      processedSnapshots.value++;
-      processedThisRound++;
-      if (result && !result.obstructed) {
-        reads.push(result.tiles);
-        lastGoodFrame = snapshot.frame;
-        lastCorners = result.corners;
-        statusLine.value = `Read ${reads.length}/${SNAPSHOTS_PER_REFRESH} snapshots`;
-      }
-      else {
-        statusLine.value = result ? "Board obstructed — snapshot skipped" : "Board not visible — snapshot skipped";
-      }
-      if (processedThisRound >= SNAPSHOTS_PER_REFRESH)
-        finishAcquisition();
+    const result = await detectGrid(captureCanvas);
+    if (snapshotRevision !== revision)
+      return;
+    processedSnapshots.value++;
+    processedThisRound++;
+    if (result && !result.obstructed) {
+      goodCanvas = copyFrame(captureCanvas, goodCanvas);
+      hasGoodFrame = goodCanvas !== null;
+      reads.push(result.tiles);
+      lastCorners = result.corners;
+      statusLine.value = `Read ${reads.length}/${SNAPSHOTS_PER_REFRESH} snapshots`;
     }
+    else {
+      statusLine.value = result ? "Board obstructed — snapshot skipped" : "Board not visible — snapshot skipped";
+    }
+    if (processedThisRound >= SNAPSHOTS_PER_REFRESH)
+      finishAcquisition();
   }
   finally {
     working = false;
@@ -588,7 +579,6 @@ onUnmounted(() => {
               <span class="text-xs">{{ i + 1 }}.</span>
               <span class="text-lg font-bold tracking-wide">{{ word.word.toUpperCase() }}</span>
               <span class="text-xs text-base-content/70">{{ word.score }} pts</span>
-              <span v-if="predictedTiles[i + 1]" class="font-mono text-xs text-base-content/70">→ {{ predictedTiles[i + 1] }}</span>
             </div>
           </div>
         </div>
