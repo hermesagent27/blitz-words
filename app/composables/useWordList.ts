@@ -1,5 +1,8 @@
+import type { ScoredWord, Tile } from "~/utils/solver";
 // app/composables/useWordList.ts
-import { Trie } from "~/utils/solver";
+import type { SolverRequest, SolverResponse } from "~/workers/solver.worker";
+
+type DistributiveOmit<T, K extends keyof any> = T extends unknown ? Omit<T, K> : never;
 
 export type RemoveWordResult = {
   removed: boolean;
@@ -7,13 +10,44 @@ export type RemoveWordResult = {
   message?: string;
 };
 
+type Pending = { resolve: (value: SolverResponse) => void; reject: (reason: Error) => void };
+
 export function useWordList() {
-  const trie = shallowRef<Trie | null>(null);
+  const ready = ref(false);
   const loading = ref(false);
   const error = ref<string | null>(null);
+  let worker: Worker | null = null;
+  let nextId = 0;
+  const pending = new Map<number, Pending>();
+
+  function getWorker(): Worker {
+    if (!worker) {
+      worker = new Worker(new URL("../workers/solver.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<SolverResponse>) => {
+        const entry = pending.get(event.data.id);
+        pending.delete(event.data.id);
+        entry?.resolve(event.data);
+      };
+      worker.onerror = (event) => {
+        const failure = new Error(event.message || "Solver worker failed");
+        for (const entry of pending.values())
+          entry.reject(failure);
+        pending.clear();
+      };
+    }
+    return worker;
+  }
+
+  function call(request: DistributiveOmit<SolverRequest, "id">): Promise<SolverResponse> {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      getWorker().postMessage({ ...request, id });
+    });
+  }
 
   async function load() {
-    if (trie.value)
+    if (ready.value)
       return;
     loading.value = true;
     error.value = null;
@@ -21,14 +55,10 @@ export function useWordList() {
       const res = await fetch("/dict/words.txt");
       if (!res.ok)
         throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      const t = new Trie();
-      for (const line of text.split("\n")) {
-        const w = line.trim();
-        if (w.length >= 3)
-          t.insert(w);
-      }
-      trie.value = t;
+      const response = await call({ type: "init", text: await res.text() });
+      if (!response.ok)
+        throw new Error(response.error);
+      ready.value = true;
     }
     catch (e: unknown) {
       error.value = e instanceof Error ? e.message : String(e);
@@ -38,15 +68,30 @@ export function useWordList() {
     }
   }
 
-  function removeLocal(word: string): { removed: boolean; message?: string } {
+  /** Solve off the main thread; resolves to null when the dictionary is unavailable. */
+  async function solve(tiles: Tile[][], played: ReadonlySet<string>): Promise<ScoredWord[] | null> {
+    if (!ready.value)
+      return null;
+    try {
+      const response = await call({ type: "solve", tiles, played: [...played] });
+      return response.ok ? (response.words ?? []) : null;
+    }
+    catch {
+      return null;
+    }
+  }
+
+  async function removeLocal(word: string): Promise<{ removed: boolean; message?: string }> {
     const w = word.trim().toLowerCase();
     if (!w)
       return { removed: false, message: "Enter a word to remove" };
-    if (!trie.value)
+    if (!ready.value)
       return { removed: false, message: "Dictionary is still loading" };
-    if (!trie.value.has(w))
+    const response = await call({ type: "remove", word: w });
+    if (!response.ok)
+      return { removed: false, message: response.error };
+    if (!response.removed)
       return { removed: false, message: `"${w}" is not in the dictionary` };
-    trie.value.remove(w);
     return { removed: true };
   }
 
@@ -57,7 +102,7 @@ export function useWordList() {
    */
   async function remove(word: string): Promise<RemoveWordResult> {
     const w = word.trim().toLowerCase();
-    const local = removeLocal(w);
+    const local = await removeLocal(w);
     if (!local.removed)
       return local;
     try {
@@ -78,5 +123,10 @@ export function useWordList() {
     }
   }
 
-  return { trie, loading: readonly(loading), error: readonly(error), load, remove };
+  onUnmounted(() => {
+    worker?.terminate();
+    worker = null;
+  });
+
+  return { ready: readonly(ready), loading: readonly(loading), error: readonly(error), load, solve, remove };
 }

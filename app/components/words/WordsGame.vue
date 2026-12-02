@@ -4,10 +4,11 @@ import type { ScoredWord, Tile } from "~/utils/solver";
 
 import { projectBoardPoint } from "~/utils/boardGeometry";
 import { createSilentPathSequence, pathAnimationDuration, pathLineStyle } from "~/utils/pathAnimation";
-import { BOARD_SIZE, predictPathPosition, suggestedWords } from "~/utils/solver";
+import { observeLongTasks, timed, timingSummary } from "~/utils/perf";
+import { BOARD_SIZE, predictPathPosition } from "~/utils/solver";
 import { createWordSpeech } from "~/utils/wordSpeech";
 
-const { trie, error: dictionaryError, load: loadWords, remove: removeWord } = useWordList();
+const { error: dictionaryError, solve: solveWords, load: loadWords, remove: removeWord } = useWordList();
 const { videoEl, canvasEl, ready: cameraReady, error: cameraError, start: startCamera, stop: stopCamera, captureFrame } = useCamera();
 const { error: ocrError, detectGrid } = useOcr();
 const snapshotEl = ref<HTMLCanvasElement | null>(null);
@@ -20,6 +21,9 @@ const animatedWords = ref<number[]>([]);
 const animationRun = ref(0);
 const scanning = ref(false);
 const processedSnapshots = ref(0);
+const perfLine = ref("");
+const longTasks = ref(0);
+let stopLongTaskObserver: (() => void) | null = null;
 const detection = ref<Point[] | null>(null);
 const tiles = ref<Tile[][] | null>(null);
 const selectedWords = ref<ScoredWord[]>([]);
@@ -175,7 +179,7 @@ async function submitRemoveWord() {
       wordToRemove.value = "";
       lastSignature.value = "";
       if (tiles.value) {
-        solveCurrent(tiles.value);
+        await solveCurrent(tiles.value);
         if (frozen.value && !acquiring && selectedWords.value.length) {
           startPlayback(speechEnabled.value && !!speech);
         }
@@ -187,15 +191,17 @@ async function submitRemoveWord() {
   }
 }
 
-function solveCurrent(board: Tile[][]) {
+async function solveCurrent(board: Tile[][]) {
   tiles.value = board;
-  if (!trie.value)
-    return;
   const signature = board.flat().map(tile => tile.letter).join("|");
   if (signature === lastSignature.value)
     return;
+  const solveRevision = revision;
+  const words = await timed("solve", () => solveWords(board, playedWords));
+  if (!words || solveRevision !== revision)
+    return;
   lastSignature.value = signature;
-  selectedWords.value = suggestedWords(board, trie.value, playedWords);
+  selectedWords.value = words;
 }
 
 /**
@@ -276,7 +282,7 @@ function voteBoard(boards: Tile[][][]): Tile[][] {
   }));
 }
 
-function finishAcquisition() {
+async function finishAcquisition(snapshotRevision: number) {
   const board = voteBoard(reads);
   const letters = board.flat().filter(tile => tile.letter).length;
   if (!hasGoodFrame || !goodCanvas || letters < MIN_LOCK_LETTERS) {
@@ -287,7 +293,9 @@ function finishAcquisition() {
     return;
   }
   detection.value = lastCorners;
-  solveCurrent(board);
+  await solveCurrent(board);
+  if (snapshotRevision !== revision || !goodCanvas)
+    return;
   lockSnapshot(goodCanvas);
 }
 
@@ -322,6 +330,7 @@ async function captureSnapshot() {
     if (snapshotRevision !== revision)
       return;
     processedSnapshots.value++;
+    perfLine.value = timingSummary();
     processedThisRound++;
     if (result && !result.obstructed) {
       goodCanvas = copyFrame(captureCanvas, goodCanvas);
@@ -334,7 +343,7 @@ async function captureSnapshot() {
       statusLine.value = result ? "Board obstructed — snapshot skipped" : "Board not visible — snapshot skipped";
     }
     if (processedThisRound >= SNAPSHOTS_PER_REFRESH)
-      finishAcquisition();
+      await finishAcquisition(snapshotRevision);
   }
   finally {
     working = false;
@@ -367,6 +376,7 @@ onMounted(async () => {
     speechError.value = "Text-to-speech is not supported in this browser.";
   }
   document.addEventListener("visibilitychange", visibilityChanged);
+  stopLongTaskObserver = observeLongTasks(() => longTasks.value++);
   await loadWords();
   await startCamera();
   startScanning();
@@ -379,6 +389,7 @@ onUnmounted(() => {
   document.removeEventListener("visibilitychange", visibilityChanged);
   stopScanning();
   stopCamera();
+  stopLongTaskObserver?.();
 });
 </script>
 
@@ -545,6 +556,7 @@ onUnmounted(() => {
         <div class="flex shrink-0 flex-wrap justify-center gap-x-2 text-center text-xs text-base-content/70">
           <span>{{ statusLine }}</span>
           <span>Processed snapshots: {{ processedSnapshots }}</span>
+          <span v-if="perfLine">{{ perfLine }} · UI stalls: {{ longTasks }}</span>
           <span v-if="tiles" class="font-mono" aria-label="Confirmed board">
             {{ tiles.map(row => row.map(tile => tile.letter || "?").join(" ")).join(" / ") }}
           </span>

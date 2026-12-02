@@ -22,6 +22,9 @@ export default defineNuxtConfig({
     },
   },
   vite: {
+    worker: {
+      format: "es",
+    },
     plugins: [
       tailwindcss(),
     ],

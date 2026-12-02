@@ -9,17 +9,13 @@ type Candidate = { x: number; y: number; size: number; area: number };
  * The detected tile centers are fitted to a perspective transform; projecting
  * half a cell beyond the outer centers gives the board's four edges.
  */
-export function detectBoardCorners(cv: Record<string, any>, source: HTMLCanvasElement): Point[] | null {
-  const scale = Math.min(1, 1200 / Math.max(source.width, source.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.round(source.width * scale);
-  canvas.height = Math.round(source.height * scale);
-  const context = canvas.getContext("2d");
-  if (!context)
-    throw new Error("Unable to create board detection canvas");
-  context.drawImage(source, 0, 0, canvas.width, canvas.height);
-
-  const src = cv.imread(canvas);
+export function detectBoardCorners(cv: Record<string, any>, source: any): Point[] | null {
+  const scale = Math.min(1, 1200 / Math.max(source.cols, source.rows));
+  const src = new cv.Mat();
+  if (scale < 1)
+    cv.resize(source, src, new cv.Size(Math.round(source.cols * scale), Math.round(source.rows * scale)), 0, 0, cv.INTER_AREA);
+  else
+    source.copyTo(src);
   const gray = new cv.Mat();
   const blur = new cv.Mat();
   const threshold = new cv.Mat();
@@ -32,7 +28,7 @@ export function detectBoardCorners(cv: Record<string, any>, source: HTMLCanvasEl
     cv.findContours(threshold, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
 
     const candidates: Candidate[] = [];
-    const imageArea = canvas.width * canvas.height;
+    const imageArea = src.cols * src.rows;
     for (let i = 0; i < contours.size(); i++) {
       const contour = contours.get(i);
       const approx = new cv.Mat();
@@ -117,7 +113,7 @@ export function detectBoardCorners(cv: Record<string, any>, source: HTMLCanvasEl
           };
         });
         if (points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y)
-          || p.x < 0 || p.y < 0 || p.x >= source.width || p.y >= source.height)) {
+          || p.x < 0 || p.y < 0 || p.x >= source.cols || p.y >= source.rows)) {
           continue;
         }
         best = points;
